@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -74,6 +76,8 @@ class MainActivity : ComponentActivity() {
 
     private var pinnedState by mutableStateOf(false)
     private var pendingStartAfterResume by mutableStateOf(false)
+    private var activePlayerPackage by mutableStateOf<String?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -112,7 +116,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Sinkronkan status lock task secara berkala agar perubahan pop-up / sistem langsung terbaca
                 LaunchedEffect(pinnedState) {
                     while (true) {
                         delay(400L)
@@ -131,21 +134,36 @@ class MainActivity : ComponentActivity() {
                         onSelectApp = { pkg ->
                             hapticTap(view)
                             selectedPackage = pkg
+                            activePlayerPackage = pkg
                         },
                         onStartApps = {
                             hapticTap(view)
-                            // Siapkan pemutar musik di latar belakang bila tersedia tanpa menutup aktivitas ini
-                            selectedPackage?.let { pkg ->
-                                MediaControllerHelper.sendMediaKey(context, android.view.KeyEvent.KEYCODE_MEDIA_PLAY)
-                                val intent = context.packageManager.getLaunchIntentForPackage(pkg)
-                                if (intent != null) {
+                            val targetPkg = selectedPackage
+                            activePlayerPackage = targetPkg
+                            isPaused = false
+
+                            // Buka aplikasi musik pilihan agar mengambil fokus audio, lalu kembali ke kontrol
+                            if (targetPkg != null) {
+                                MediaControllerHelper.activateSelectedPlayer(context, targetPkg)
+                                mainHandler.postDelayed({
+                                    MediaControllerHelper.playSelectedTrack(context, targetPkg)
+                                    val relaunch = Intent(context, MainActivity::class.java).apply {
+                                        addFlags(
+                                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                        )
+                                    }
                                     try {
-                                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                                        context.startActivity(relaunch)
                                     } catch (_: Exception) {
                                     }
-                                }
+                                    mainHandler.postDelayed({
+                                        triggerScreenPinning(context)
+                                    }, 350L)
+                                }, 700L)
+                            } else {
+                                triggerScreenPinning(context)
                             }
-                            triggerScreenPinning(context)
                         }
                     )
                 } else {
@@ -153,16 +171,16 @@ class MainActivity : ComponentActivity() {
                         isPaused = isPaused,
                         onNext = {
                             hapticTap(view)
-                            MediaControllerHelper.nextTrack(context)
+                            MediaControllerHelper.nextTrack(context, activePlayerPackage ?: selectedPackage)
                         },
                         onTogglePause = {
                             hapticTap(view)
-                            MediaControllerHelper.togglePlayPause(context)
+                            MediaControllerHelper.togglePlayPause(context, activePlayerPackage ?: selectedPackage)
                             isPaused = !isPaused
                         },
                         onPrevious = {
                             hapticTap(view)
-                            MediaControllerHelper.previousTrack(context)
+                            MediaControllerHelper.previousTrack(context, activePlayerPackage ?: selectedPackage)
                         }
                     )
                 }
@@ -278,7 +296,6 @@ private fun StartAndSelectMusicScreen(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Bagian Atas: Tombol MULAI APPS + teks Screen pinned permission acces
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -317,7 +334,6 @@ private fun StartAndSelectMusicScreen(
             )
         }
 
-        // Bagian Bawah: Card List Select Music Player App
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -355,7 +371,6 @@ private fun StartAndSelectMusicScreen(
                                     .clickable { onSelectApp(app.packageName) },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                // Radio button lingkaran kiri
                                 Box(
                                     modifier = Modifier
                                         .size(28.dp)
@@ -375,7 +390,6 @@ private fun StartAndSelectMusicScreen(
 
                                 Spacer(modifier = Modifier.width(12.dp))
 
-                                // Kotak item berisi ikon & nama aplikasi
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
@@ -417,7 +431,6 @@ private fun StartAndSelectMusicScreen(
                         }
                     }
 
-                    // Indikator scrollbar di sisi kanan daftar
                     val totalItems = musicApps.size
                     if (totalItems > 1) {
                         val firstVisible = listState.firstVisibleItemIndex
@@ -466,7 +479,6 @@ private fun EmbeddedMusicControlScreen(
                 .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Bagian Atas: NEXT
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -486,7 +498,6 @@ private fun EmbeddedMusicControlScreen(
                 )
             }
 
-            // Bagian Bawah: PREVIOUS
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -507,7 +518,6 @@ private fun EmbeddedMusicControlScreen(
             }
         }
 
-        // Kotak Tengah Lebar: PAUSE / RESUME
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
