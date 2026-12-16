@@ -2,8 +2,10 @@ package com.privacyembed.musiccontrol
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
@@ -42,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,13 +68,18 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+
+    private var pinnedState by mutableStateOf(false)
+    private var pendingStartAfterResume by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pinnedState = checkIsScreenPinned(this)
 
         setContent {
             val scheme = darkColorScheme(
@@ -91,7 +99,6 @@ class MainActivity : ComponentActivity() {
                 var selectedPackage by remember {
                     mutableStateOf(musicApps.firstOrNull()?.packageName)
                 }
-                var isPinned by remember { mutableStateOf(checkIsScreenPinned(context)) }
                 var isPaused by remember { mutableStateOf(false) }
 
                 DisposableEffect(view) {
@@ -105,7 +112,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (!isPinned) {
+                // Sinkronkan status lock task secara berkala agar perubahan pop-up / sistem langsung terbaca
+                LaunchedEffect(pinnedState) {
+                    while (true) {
+                        delay(400L)
+                        val currentPinned = checkIsScreenPinned(context)
+                        if (currentPinned != pinnedState) {
+                            pinnedState = currentPinned
+                        }
+                    }
+                }
+
+                if (!pinnedState) {
                     StartAndSelectMusicScreen(
                         view = view,
                         musicApps = musicApps,
@@ -116,16 +134,18 @@ class MainActivity : ComponentActivity() {
                         },
                         onStartApps = {
                             hapticTap(view)
-                            MediaControllerHelper.launchMusicApp(context, selectedPackage)
-                            val started = tryStartScreenPinning()
-                            isPinned = checkIsScreenPinned(context)
-                            if (!started) {
-                                Toast.makeText(
-                                    context,
-                                    "Aktifkan 'Pin layar / Screen pinning' di Setelan Keamanan Android",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                            // Siapkan pemutar musik di latar belakang bila tersedia tanpa menutup aktivitas ini
+                            selectedPackage?.let { pkg ->
+                                MediaControllerHelper.sendMediaKey(context, android.view.KeyEvent.KEYCODE_MEDIA_PLAY)
+                                val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+                                if (intent != null) {
+                                    try {
+                                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                                    } catch (_: Exception) {
+                                    }
+                                }
                             }
+                            triggerScreenPinning(context)
                         }
                     )
                 } else {
@@ -157,6 +177,51 @@ class MainActivity : ComponentActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+
+        pinnedState = checkIsScreenPinned(this)
+        if (!pinnedState && pendingStartAfterResume) {
+            pendingStartAfterResume = false
+            window.decorView.post {
+                tryStartScreenPinning()
+                pinnedState = checkIsScreenPinned(this)
+            }
+        } else {
+            pendingStartAfterResume = false
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            pinnedState = checkIsScreenPinned(this)
+        }
+    }
+
+    private fun triggerScreenPinning(context: Context) {
+        if (checkIsScreenPinned(context)) {
+            pinnedState = true
+            return
+        }
+
+        val started = tryStartScreenPinning()
+        pinnedState = checkIsScreenPinned(context)
+
+        if (!pinnedState && !started) {
+            pendingStartAfterResume = true
+            Toast.makeText(
+                context,
+                "Aktifkan 'Pin layar / Screen pinning' di Setelan, lalu kembali ke aplikasi",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun tryStartScreenPinning(): Boolean {
