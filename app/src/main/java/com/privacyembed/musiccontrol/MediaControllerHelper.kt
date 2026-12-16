@@ -17,63 +17,99 @@ data class MusicPlayerApp(
 
 object MediaControllerHelper {
 
+    private val excludedPackages = setOf(
+        "com.termux",
+        "com.termux.api",
+        "com.termux.styling",
+        "com.termux.widget",
+        "com.lexis.audio.editor.free",
+        "com.lexis.audio.editor.pro"
+    )
+
+    private val excludedKeywords = listOf(
+        "termux",
+        "terminal",
+        "editor",
+        "recorder",
+        "voice memo",
+        "perekam"
+    )
+
     fun getInstalledMusicApps(context: Context): List<MusicPlayerApp> {
         val pm = context.packageManager
         val resultMap = LinkedHashMap<String, MusicPlayerApp>()
 
-        val intents = listOf(
-            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC),
-            Intent(Intent.ACTION_VIEW).setType("audio/*")
-        )
-
-        for (intent in intents) {
-            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, 0)
-            }
-
-            for (info in resolveInfos) {
-                val pkg = info.activityInfo?.packageName ?: continue
-                if (pkg == context.packageName || resultMap.containsKey(pkg)) continue
-                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
-                val icon = info.loadIcon(pm)
-                resultMap[pkg] = MusicPlayerApp(
-                    packageName = pkg,
-                    label = label,
-                    icon = icon
-                )
-            }
+        val musicIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC)
+        val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(musicIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(musicIntent, 0)
         }
 
-        // Fallback jika perangkat tidak mengembalikan hasil dari intent khusus musik
-        if (resultMap.isEmpty()) {
-            val knownPackages = listOf(
-                "com.spotify.music",
-                "com.google.android.apps.youtube.music",
-                "com.amazon.mp3",
-                "deezer.android.app",
-                "com.apple.android.music"
+        for (info in resolveInfos) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == context.packageName || resultMap.containsKey(pkg)) continue
+            val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
+            if (!isAllowedMusicPlayer(pkg, label)) continue
+            val icon = info.loadIcon(pm)
+            resultMap[pkg] = MusicPlayerApp(
+                packageName = pkg,
+                label = label,
+                icon = icon
             )
-            for (pkg in knownPackages) {
-                val launchIntent = pm.getLaunchIntentForPackage(pkg) ?: continue
-                val appInfo = launchIntent.resolveActivityInfo(pm, 0) ?: continue
-                val label = appInfo.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
-                val icon = appInfo.loadIcon(pm)
-                resultMap[pkg] = MusicPlayerApp(pkg, label, icon)
-            }
+        }
+
+        // Pastikan pemutar musik populer yang terpasang juga terdeteksi jika tidak muncul di CATEGORY_APP_MUSIC
+        val knownPlayers = listOf(
+            "com.spotify.music",
+            "com.google.android.apps.youtube.music",
+            "com.musicolet.app",
+            "in.krosbits.musicolet",
+            "com.amazon.mp3",
+            "deezer.android.app",
+            "com.apple.android.music",
+            "com.ss.android.ugc.trill",
+            "com.soundcloud.android",
+            "com.maxmpz.audioplayer",
+            "org.videolan.vlc"
+        )
+
+        for (pkg in knownPlayers) {
+            if (pkg == context.packageName || resultMap.containsKey(pkg)) continue
+            val launchIntent = pm.getLaunchIntentForPackage(pkg) ?: continue
+            val appInfo = launchIntent.resolveActivityInfo(pm, 0) ?: continue
+            val label = appInfo.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
+            if (!isAllowedMusicPlayer(pkg, label)) continue
+            val icon = appInfo.loadIcon(pm)
+            resultMap[pkg] = MusicPlayerApp(pkg, label, icon)
         }
 
         return resultMap.values.sortedBy { it.label.lowercase() }
     }
 
-    fun launchMusicApp(context: Context, packageName: String?): Boolean {
-        if (packageName.isNullOrBlank()) return false
+    private fun isAllowedMusicPlayer(packageName: String, label: String): Boolean {
+        val lowerPkg = packageName.lowercase()
+        val lowerLabel = label.lowercase()
+        if (lowerPkg in excludedPackages) return false
+        if (excludedKeywords.any { lowerPkg.contains(it) || lowerLabel.contains(it) }) return false
+        return true
+    }
+
+    fun activateSelectedPlayer(context: Context, targetPackage: String?): Boolean {
+        if (targetPackage.isNullOrBlank()) return false
         return try {
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            // Kirim PAUSE ke player lama agar tidak rebutan kontrol
+            sendKeyEvent(audioManager, KeyEvent.KEYCODE_MEDIA_PAUSE)
+
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPackage)
                 ?: return false
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
             context.startActivity(launchIntent)
             true
         } catch (_: Exception) {
@@ -81,27 +117,46 @@ object MediaControllerHelper {
         }
     }
 
-    fun sendMediaKey(context: Context, keyCode: Int): Boolean {
+    fun sendMediaKey(context: Context, keyCode: Int, targetPackage: String? = null): Boolean {
         return try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 ?: return false
 
-            val eventTime = SystemClock.uptimeMillis()
-            val downEvent = KeyEvent(
-                eventTime,
-                eventTime,
-                KeyEvent.ACTION_DOWN,
-                keyCode,
-                0
-            )
-            val upEvent = KeyEvent(
-                eventTime,
-                eventTime,
-                KeyEvent.ACTION_UP,
-                keyCode,
-                0
-            )
+            if (!targetPackage.isNullOrBlank()) {
+                val eventTime = SystemClock.uptimeMillis()
+                val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                    setPackage(targetPackage)
+                    putExtra(
+                        Intent.EXTRA_KEY_EVENT,
+                        KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0)
+                    )
+                }
+                try {
+                    context.sendBroadcast(mediaButtonIntent)
+                    val upIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                        setPackage(targetPackage)
+                        putExtra(
+                            Intent.EXTRA_KEY_EVENT,
+                            KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, keyCode, 0)
+                        )
+                    }
+                    context.sendBroadcast(upIntent)
+                } catch (_: Exception) {
+                }
+            }
 
+            sendKeyEvent(audioManager, keyCode)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sendKeyEvent(audioManager: AudioManager?, keyCode: Int): Boolean {
+        if (audioManager == null) return false
+        return try {
+            val eventTime = SystemClock.uptimeMillis()
+            val downEvent = KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0)
+            val upEvent = KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, keyCode, 0)
             audioManager.dispatchMediaKeyEvent(downEvent)
             audioManager.dispatchMediaKeyEvent(upEvent)
             true
@@ -110,13 +165,16 @@ object MediaControllerHelper {
         }
     }
 
-    fun nextTrack(context: Context): Boolean =
-        sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT)
+    fun nextTrack(context: Context, targetPackage: String?): Boolean =
+        sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT, targetPackage)
 
-    fun previousTrack(context: Context): Boolean =
-        sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+    fun previousTrack(context: Context, targetPackage: String?): Boolean =
+        sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS, targetPackage)
 
-    fun togglePlayPause(context: Context): Boolean {
+    fun playSelectedTrack(context: Context, targetPackage: String?): Boolean =
+        sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY, targetPackage)
+
+    fun togglePlayPause(context: Context, targetPackage: String?): Boolean {
         return try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             val isPlaying = audioManager?.isMusicActive == true
@@ -125,10 +183,10 @@ object MediaControllerHelper {
             } else {
                 KeyEvent.KEYCODE_MEDIA_PLAY
             }
-            val sent = sendMediaKey(context, code)
-            if (!sent) sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) else true
+            val sent = sendMediaKey(context, code, targetPackage)
+            if (!sent) sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, targetPackage) else true
         } catch (_: Exception) {
-            sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, targetPackage)
         }
     }
 }
